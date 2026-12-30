@@ -19,7 +19,8 @@
 - 本地试用包与正式版本分开记录。本地试用不创建远端标签、PR 或 Release。Windows、Debian 和 Apple 芯片 Mac 的文件名和版本从 `VERSION` 读取。
 - 逐个对 `frontend/*.js` 运行 `node --check`。安装 Playwright 的 Chromium 和 WebKit 后，分别执行 `python tests/ui.py` 与 `python tests/ui.py --engine webkit`。截图只能使用 `tests/fixture.js` 的合成内容。
 - Debian 使用 `sh build-unix.sh` 构建，在干净用户目录安装 DEB，核验包清单、动态依赖、菜单入口和数据路径。分别验证 X11 和目标 Wayland 合成器，记录可用的托盘与来源能力。
-- Mac 仅发布 Apple Silicon。使用 Apple 芯片机器或 GitHub Actions 的 `macos-15` 执行 `sh build-unix.sh`。解压后复核 arm64、Info.plist、可执行权限及临时签名。无 Mac 设备时明确标注未做桌面验收、未公证。原生验收另查剪贴板授权、图片、菜单栏、自启和默认应用。
+- Linux 回写必须用包含中文、表情与换行的合成数据，分别比对 `text/plain`、`text/plain;charset=utf-8`、`UTF8_STRING` 和 PNG 的原始字节。检查无 XEmbed 托盘时关闭窗口能正常退出。
+- Mac 仅发布 Apple Silicon。使用 Apple 芯片机器或 GitHub Actions 的 `macos-26` 执行 `sh build-unix.sh`。解压后复核 arm64、Info.plist、可执行权限及临时签名。无 Mac 设备时明确标注未做桌面验收、未公证。原生验收另查剪贴板授权、图片、菜单栏、自启和默认应用。
 - 原生验收覆盖从旧库副本迁移、分钟边界、短期去重与跨天复制、留存清理确认、后台恢复、导出和退出。原数据库备份不要用旧版覆盖。
 
 ## 候选提交与发布后回读

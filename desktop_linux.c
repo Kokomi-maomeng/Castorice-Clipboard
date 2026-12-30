@@ -92,9 +92,18 @@ typedef struct {
 
 static void provide(GtkClipboard *cb, GtkSelectionData *dest, guint type, gpointer user) {
     Write *w = user;
-    if (type == 0) gtk_selection_data_set_text(dest, (char *)w->data, w->size);
-    if (type == 1) gtk_selection_data_set(dest, gtk_selection_data_get_target(dest), 8, w->data, w->size);
-    if (type == 2) gtk_selection_data_set(dest, gtk_selection_data_get_target(dest), 8, (const guchar *)"1", 1);
+    GdkAtom target = gtk_selection_data_get_target(dest);
+    // GTK 3 maps Wayland text/plain to STRING, whose default conversion
+    // escapes non-Latin characters. Preserve X11's legacy STRING encoding.
+    if (type == 2)
+        gtk_selection_data_set(dest, target, 8, (const guchar *)"1", 1);
+    else if (type == 1 || target == gdk_atom_intern_static_string("text/plain") ||
+             target == gdk_atom_intern_static_string("text/plain;charset=utf-8") ||
+             target == gdk_atom_intern_static_string("UTF8_STRING") ||
+             (target == GDK_TARGET_STRING && !GDK_IS_X11_DISPLAY(gtk_clipboard_get_display(cb))))
+        gtk_selection_data_set(dest, target, 8, w->data, w->size);
+    else
+        gtk_selection_data_set_text(dest, (char *)w->data, w->size);
 }
 static void release_write(GtkClipboard *cb, gpointer user) {
     Write *w = user;
@@ -140,6 +149,11 @@ static void tray_popup(GtkStatusIcon *icon, guint button, guint time, GtkMenu *m
 static gboolean init_desktop(gpointer unused) {
     board = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
     g_signal_connect(board, "owner-change", G_CALLBACK(changed), NULL);
+    // GtkStatusIcon requires XEmbed. Other backends must close normally.
+    if (!GDK_IS_X11_DISPLAY(gtk_clipboard_get_display(board))) {
+        trayEvent(0);
+        return G_SOURCE_REMOVE;
+    }
     GtkStatusIcon *icon = gtk_status_icon_new_from_icon_name("edit-paste");
     gtk_status_icon_set_tooltip_text(icon,"Castorice-Clipboard");
     g_signal_connect(icon, "notify::embedded", G_CALLBACK(tray_status), NULL);

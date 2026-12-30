@@ -5,7 +5,7 @@ package main
 /*
 #cgo linux pkg-config: gtk+-3.0 x11
 #cgo darwin CFLAGS: -fblocks
-#cgo darwin LDFLAGS: -framework AppKit -framework ImageIO -framework CoreGraphics
+#cgo darwin LDFLAGS: -framework AppKit -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
 #include "desktop.h"
 */
 import "C"
