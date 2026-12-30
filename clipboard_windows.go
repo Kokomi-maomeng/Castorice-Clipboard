@@ -131,8 +131,11 @@ func (c *clipboard) listen(ready chan<- error, capture func(clip), report func(e
 		case wmStop:
 			return
 		case wmCopy:
-			request := <-c.requests
-			request.reply <- c.write(request.item)
+			select {
+			case request := <-c.requests:
+				request.reply <- c.write(request.item)
+			default:
+			}
 		case wmUpdate:
 			item, sequence, err := c.read(lastSequence)
 			if err != nil {
@@ -261,7 +264,14 @@ func (c *clipboard) snapshot(previous uintptr) (func() clip, uintptr) {
 	finish := c.readContent()
 	// Delayed rendering can change the sequence during GetClipboardData.
 	sequence, _, _ = clipboardSequence.Call()
-	return finish, sequence
+	if finish == nil {
+		return nil, sequence
+	}
+	return func() clip {
+		item := finish()
+		item.Source = sourceForWindow(owner)
+		return item
+	}, sequence
 }
 
 func (c *clipboard) readContent() func() clip {

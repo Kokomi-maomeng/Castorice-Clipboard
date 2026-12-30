@@ -54,7 +54,8 @@ func TestHistoryReopensSearchesAndDeletes(t *testing.T) {
 	}
 }
 
-func TestHistoryPrunesOldestAtStartup(t *testing.T) {
+func TestHistoryUnlimitedAtStartup(t *testing.T) {
+	const maxItems = 500
 	dir := t.TempDir()
 	first := time.Now().UTC()
 	for index := 0; index <= maxItems; index++ {
@@ -69,7 +70,7 @@ func TestHistoryPrunesOldestAtStartup(t *testing.T) {
 	}
 	defer h.close()
 	view, err := h.list("", "")
-	if err != nil || view.Total != maxItems || view.Bytes != 4*maxItems {
+	if err != nil || view.Total != maxItems+1 || view.Bytes != 4*(maxItems+1) {
 		t.Fatalf("history count = %d, size = %d, error = %v", view.Total, view.Bytes, err)
 	}
 	if !view.Items[0].Time.Equal(first.Add(maxItems * time.Second)) {

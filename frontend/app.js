@@ -1,348 +1,455 @@
 "use strict";
+const state = { kind: "", query: "", start: 0, end: 0, selected: "", split: false };
+const content = $("detail-content"),
+  encoder = new TextEncoder();
+let revision = 0,
+  detailRevision = 0,
+  current,
+  refreshTimer,
+  searchTimer,
+  background = false,
+  dirty = false,
+  copying = false;
 
-const $ = (id) => document.getElementById(id);
-const date = new Intl.DateTimeFormat("zh-CN", {
-  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-});
-const timeOfDay = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
-const filters = [...document.querySelectorAll(".filter")];
-const state = { kind: "", query: "", selected: "", revision: 0, detailRevision: 0 };
-let api;
-let refreshTimer;
-let toastTimer;
-let windowStateTimer;
-let deleting;
-let savedSettings;
-let settingsBusy = false;
-const closeActions = [...document.querySelectorAll('input[name="close-action"]')];
-
-function icon(name) {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.classList.add("icon");
-  svg.setAttribute("aria-hidden", "true");
-  const use = document.createElementNS(ns, "use");
-  use.setAttribute("href", "#i-" + name);
-  svg.append(use);
-  return svg;
-}
-
-function size(bytes) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-}
-
-function toast(text) {
-  clearTimeout(toastTimer);
-  $("snackbar").textContent = text;
-  $("snackbar").hidden = false;
-  toastTimer = setTimeout(() => { $("snackbar").hidden = true; }, 4000);
-}
-
-function showError(error) {
-  toast(errorText(error));
-}
-
-function errorText(error) {
-  const message = typeof error === "string" ? error : error?.message;
-  return message?.trim().replace(/[。．.]+$/u, "") || "操作失败，请重试";
-}
-
-function showSettingsError(error) {
-  const message = $("settings-error");
-  message.textContent = error ? errorText(error) : "";
-  message.hidden = !error;
-}
-
-function renderSettings() {
-  const toggle = $("auto-start");
-  toggle.checked = savedSettings?.startupEnabled ?? false;
-  toggle.disabled = settingsBusy || !savedSettings || Boolean(savedSettings.startupError);
-  $("close-options").disabled = settingsBusy || !savedSettings;
-  for (const action of closeActions) action.checked = action.value === (savedSettings?.closeAction || "tray");
-  $("auto-start-description").textContent = savedSettings?.startupOtherPath
-    ? "当前自启指向另一份应用，关闭后重新开启可切换到此版本"
-    : "登录 Windows 后在托盘启动，自动记录剪贴板";
-  const note = $("settings-note");
-  note.hidden = !savedSettings || savedSettings.trayAvailable;
-  note.textContent = note.hidden ? "" : "系统托盘暂不可用，关闭窗口会退出应用";
-}
-
-function scheduleWindowState() {
-  if (!window.runtime) return;
-  clearTimeout(windowStateTimer);
-  windowStateTimer = setTimeout(async () => {
-    try {
-      const maximized = await window.runtime.WindowIsMaximised();
-      const button = $("window-maximize");
-      button.title = maximized ? "还原" : "最大化";
-      button.setAttribute("aria-label", button.title);
-      button.querySelector("use").setAttribute("href", maximized ? "#i-restore" : "#i-maximize");
-    } catch (error) {
-      showError(error);
-    }
-  }, 50);
-}
-
-function toggleMaximize() {
-  window.runtime?.WindowToggleMaximise();
-  scheduleWindowState();
-}
-
-async function updateSettings(save) {
-  if (settingsBusy) return;
-  const activeControl = document.activeElement;
-  settingsBusy = true;
-  renderSettings();
-  showSettingsError("");
-  try {
-    if (save) await save();
-    savedSettings = await api.Settings();
-    showSettingsError(savedSettings.startupError);
-  } catch (error) {
-    showSettingsError(error);
-  } finally {
-    settingsBusy = false;
-    renderSettings();
-    if ($("settings-dialog").open && activeControl !== document.body && document.activeElement === document.body) {
-      activeControl.focus();
-    }
-  }
-}
-
-function listTime(value) {
-  const when = new Date(value);
-  return when.toDateString() === new Date().toDateString()
-    ? timeOfDay.format(when)
-    : date.format(when);
-}
-
-function renderList(items) {
-  const list = $("history-list");
-  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.id : "";
-  const fragment = document.createDocumentFragment();
-  let restoreFocus;
-  for (const item of items) {
-    const li = document.createElement("li");
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "clip-row";
-    button.dataset.id = item.id;
-    if (item.id === state.selected) button.setAttribute("aria-current", "true");
-    const type = document.createElement("span");
-    type.className = "clip-type " + item.kind;
-    type.append(icon(item.kind));
-    const label = document.createElement("div");
-    label.className = "clip-label";
-    const title = document.createElement("div");
-    title.className = "clip-name";
-    title.textContent = item.kind === "image" ? `图片 · ${item.width} × ${item.height}` : (item.preview.trim() || "空白文本");
-    const meta = document.createElement("div");
-    meta.className = "clip-meta";
-    meta.textContent = `${listTime(item.time)} · ${size(item.bytes)}`;
-    label.append(title, meta);
-    button.append(type, label, icon("chevron"));
-    button.addEventListener("click", () => {
-      const previous = list.querySelector('[aria-current="true"]');
-      previous?.removeAttribute("aria-current");
-      button.setAttribute("aria-current", "true");
-      state.selected = item.id;
-      $("panels").classList.add("show-detail");
-      renderDetail(item);
-      if (matchMedia("(max-width: 700px)").matches) $("back").focus();
-    });
-    if (item.id === focused) restoreFocus = button;
-    li.append(button);
-    fragment.append(li);
-  }
-  const scroll = list.scrollTop;
-  list.replaceChildren(fragment);
-  list.scrollTop = scroll;
-  if (focused) (restoreFocus || list.querySelector('[aria-current="true"]') || $("search")).focus({ preventScroll: true });
-}
-
-function renderEmpty(total) {
-  state.detailRevision++;
-  $("panels").classList.remove("show-detail");
-  $("detail").hidden = true;
-  $("detail-content").replaceChildren();
-  $("empty-preview").hidden = false;
-  $("empty-title").textContent = total ? "没有匹配的记录" : "还没有剪贴板记录";
-  $("empty-subtitle").textContent = total
-    ? "试试其他关键词，或切换内容类型"
-    : "按 Ctrl+C 复制一段文字或截取一张图片，这里就会显示你的第一条记录";
-}
-
-async function renderDetail(item) {
-  const revision = ++state.detailRevision;
-  $("empty-preview").hidden = true;
+function displayHeader(item) {
+  const date = new Date(item.time);
+  $("timestamp").textContent = stamp(date) + ":" + pad(date.getSeconds());
+  $("detail-meta").textContent =
+    (item.kind === "image" ? item.width + " × " + item.height + " · " : "") + size(item.bytes);
+  $("favorite").setAttribute("aria-pressed", item.favorite);
+  $("favorite").title = item.favorite ? "取消收藏" : "收藏";
+  $("favorite").querySelector("span").textContent = item.favorite ? "已收藏" : "收藏";
+  $("favorite").setAttribute("aria-label", $("favorite").title);
+  $("pinned").setAttribute("aria-pressed", item.pinned);
+  $("pinned").title = item.pinned ? "取消置顶" : "置顶";
+  $("pinned").setAttribute("aria-label", $("pinned").title);
+  current = item;
+  $("detail").inert = false;
   $("detail").hidden = false;
-  $("detail-title").textContent = item.kind === "image" ? "图片预览" : "文字预览";
-  const resolution = item.kind === "image" ? ` · ${item.width} × ${item.height}` : "";
-  $("detail-meta").textContent = `${date.format(new Date(item.time))}${resolution} · ${size(item.bytes)}`;
-  const content = $("detail-content");
-  const message = document.createElement("p");
-  message.className = "preview-message";
-  message.textContent = "正在载入…";
-  content.classList.toggle("picture", item.kind === "image");
-  content.replaceChildren(message);
+  if (state.split) {
+    const image = item.kind === "image";
+    panels.classList.toggle("preview-right", image);
+    panels.classList.toggle("preview-left", !image);
+    primary.root.inert = !image;
+    companion.root.inert = image;
+  }
+}
+let nextDetail,
+  fetching = false;
+async function requestDetail(item) {
+  const rev = ++detailRevision;
+  nextDetail = null;
+  if (current?.id === item.id) {
+    displayHeader(item);
+    return;
+  }
+  $("detail").inert = true;
+  nextDetail = { item, rev };
+  // At most one image is decoded at a time. A burst of clicks skips intermediate requests.
+  if (fetching) return;
+  fetching = true;
   try {
-    const value = await api.Details(item.id);
-    if (revision !== state.detailRevision) return;
-    const element = document.createElement(item.kind === "image" ? "img" : "pre");
-    if (item.kind === "image") {
-      element.src = value;
-      element.alt = "剪贴板图片";
-    } else {
-      element.textContent = value;
+    while (nextDetail) {
+      const { item, rev } = nextDetail;
+      nextDetail = null;
+      try {
+        let body;
+        if (item.kind === "image") {
+          body = new Image();
+          body.alt = "剪贴板图片";
+          body.draggable = false;
+          body.src = "/preview/" + encodeURIComponent(item.id);
+          await body.decode();
+        } else {
+          const full = encoder.encode(item.preview).length === item.bytes && !item.preview.endsWith("…");
+          const value = full ? item.preview : await api.Details(item.id);
+          body = element("pre");
+          body.textContent = value;
+        }
+        if (rev !== detailRevision || background) continue;
+        displayHeader(item);
+        content.classList.toggle("picture", item.kind === "image");
+        content.replaceChildren(body);
+        content.scrollTop = 0;
+      } catch (e) {
+        if (rev === detailRevision) {
+          displayHeader(item);
+          content.classList.remove("picture");
+          content.replaceChildren(element("p", "notice", "无法打开这条记录"));
+        }
+      }
     }
-    content.replaceChildren(element);
-    content.scrollTop = 0;
-  } catch (error) {
-    if (revision === state.detailRevision) message.textContent = "无法读取这条记录";
+  } finally {
+    fetching = false;
   }
 }
 
-async function refresh() {
-  const revision = ++state.revision;
-  try {
-    const result = await api.List(state.kind, state.query);
-    if (revision !== state.revision) return;
-    const items = result.items || [];
-    const previous = state.selected;
-    const item = items.find((entry) => entry.id === previous) || items[0];
-    state.selected = item?.id || "";
-    $("list-count").textContent = `${items.length} 条`;
-    $("list-empty").textContent = result.total
-      ? "当前筛选下没有记录"
-      : "复制的文字与图片会自动出现在这里";
-    $("list-empty").hidden = items.length > 0;
-    renderList(items);
-    if (!item) renderEmpty(result.total);
-    else if (item.id !== previous) renderDetail(item);
-  } catch (error) {
-    if (revision === state.revision) showError(error);
+function selectItem(id) {
+  for (const lane of lanes) {
+    highlight(lane.rows.get(state.selected), false);
+    highlight(lane.rows.get(id), true);
   }
+  state.selected = id;
 }
+function resetDetail() {
+  ++detailRevision;
+  nextDetail = null;
+  current = null;
+  content.replaceChildren();
+  $("detail").hidden = true;
+  panels.classList.remove("show-detail", "preview-left", "preview-right");
+  for (const lane of lanes) lane.root.inert = false;
+}
+function dismiss(restore = true) {
+  closePop(true);
+  const focus = panels.querySelector(".active .select");
+  selectItem("");
+  resetDetail();
+  if (restore) focus?.focus({ preventScroll: true });
+}
+function choose(item, keyboard = false) {
+  if (!item) return;
+  closePop(true);
+  selectItem(item.id);
+  if (!state.split) panels.classList.add("show-detail");
+  requestDetail(item);
+  if (!keyboard && $("back").offsetWidth) $("back").focus({ preventScroll: true });
+}
+$("dismiss").onclick = () => dismiss();
+$("back").onclick = () => {
+  panels.classList.remove("show-detail");
+  primary.rows.get(state.selected)?.querySelector(".select").focus({ preventScroll: true });
+};
+$("timestamp").onclick = () => current && showWhen(current);
+$("source").onclick = () => current && showSource(current);
 
-function scheduleRefresh() {
+async function refresh({ reset = false, select = "", only = null } = {}) {
+  if (background) {
+    dirty = true;
+    return;
+  }
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(refresh, 75);
+  const rev = ++revision;
+  const { kind, query, start, end } = state;
+  const split = kind === "split";
+  const changed = split !== state.split;
+  const load = (lane, type, term) => {
+    const { page, size } = lane;
+    const q = { kind: type, query: term, start, end, page, size, companion: lane === companion };
+    const key = JSON.stringify(q);
+    if (only && only !== lane && !dirty && lane.key === key) return lane.result;
+    return api.List(q).then((result) => ({ result, key }));
+  };
+  try {
+    const [first, second] = await Promise.all([
+      load(primary, split ? "image" : kind, split ? "" : query),
+      split ? load(companion, "text", query) : null,
+    ]);
+    if (rev !== revision || background) return;
+    const items = first.result.items || [];
+    if (changed) {
+      resetDetail();
+      panels.classList.toggle("split", split);
+      companion.root.hidden = !split;
+      state.split = split;
+      state.selected = "";
+      if (!split) {
+        reconcile(companion, [], true, "split", "");
+        companion.items = [];
+        companion.key = companion.result = null;
+      }
+    }
+    const find = (id) => items.find((i) => i.id === id) || second?.result.items?.find((i) => i.id === id);
+    const item =
+      reset && (!only || !split || only.rows.has(state.selected)) ? null : find(select || state.selected);
+    const selected = item || (!split ? items[0] : null);
+    if (!selected || selected.id !== state.selected || reset) closePop(true);
+    state.selected = selected?.id || "";
+    panels.classList.toggle("no-records", !split && !items.length);
+    function commit(lane, response, mode) {
+      if (response === lane.result) return;
+      lane.result = response;
+      lane.key = response.key;
+      renderLane(
+        lane,
+        response.result,
+        changed || (reset && (!only || only === lane)),
+        mode,
+        state.selected,
+      );
+    }
+    commit(primary, first, split ? "split" : kind === "image" ? "gallery" : "list");
+    if (second) commit(companion, second, "split");
+    dirty = false;
+    if (selected) await requestDetail(selected);
+    else resetDetail();
+  } catch (e) {
+    if (rev === revision) showError(e);
+  }
+}
+function scheduleRefresh() {
+  dirty = true;
+  clearTimeout(refreshTimer);
+  if (!background && !document.hidden) refreshTimer = setTimeout(refresh, 90);
+}
+function restart() {
+  clearTimeout(searchTimer);
+  primary.page = companion.page = 1;
+  panels.classList.remove("show-detail");
+  refresh({ reset: true });
+}
+function filter(kind) {
+  state.kind = kind;
+  segment(
+    $("filters"),
+    [...$("filters").children].findIndex((b) => b.dataset.kind === kind),
+  );
+  if (kind === "image") clearSearch(false);
+  $("search").placeholder = kind === "split" ? "搜索右侧文字" : "搜索历史文字";
+}
+for (const lane of lanes)
+  lane.reset.onclick = () => {
+    clearSearch(false);
+    if (!state.split) filter("");
+    changeRange(true);
+  };
+for (const b of $("filters").children)
+  b.onclick = () => {
+    if (state.kind === b.dataset.kind) return;
+    filter(b.dataset.kind);
+    restart();
+  };
+const searchBox = $("search-box"),
+  searchInput = $("search");
+function expandSearch(value) {
+  searchBox.classList.toggle("opened", value);
+  $("find").setAttribute("aria-expanded", value);
+  $("search-fields").inert = !value;
+  if (value) {
+    setZoomOpen(false);
+    searchInput.focus();
+    searchInput.select();
+  }
+}
+function clearSearch(update = true) {
+  clearTimeout(searchTimer);
+  const hadQuery = state.query;
+  searchInput.value = state.query = "";
+  expandSearch(false);
+  if (update && hadQuery) runSearch();
+}
+function runSearch() {
+  if (state.kind === "split") {
+    if (state.split && state.selected) dismiss(false);
+    companion.page = 1;
+    refresh({ reset: true, only: companion });
+  } else restart();
+}
+searchInput.oninput = (e) => {
+  state.query = e.target.value;
+  if (state.query && state.kind === "image") filter("");
+  revision++;
+  clearTimeout(searchTimer);
+  if (!e.isComposing) searchTimer = setTimeout(runSearch, 120);
+};
+searchInput.oncompositionend = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 120);
+};
+$("find").onclick = () => {
+  if (!state.split) panels.classList.remove("show-detail");
+  expandSearch(true);
+};
+$("search-close").onclick = () => {
+  clearSearch();
+  $("find").focus();
+};
+document.addEventListener(
+  "pointerdown",
+  (e) => {
+    if (!searchBox.contains(e.target) && !searchInput.value) expandSearch(false);
+  },
+  true,
+);
+searchBox.onfocusout = (e) => {
+  if (!searchBox.contains(e.relatedTarget) && !searchInput.value) expandSearch(false);
+};
+document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || e.isComposing || e.key !== "Escape" || document.querySelector("dialog[open]"))
+    return;
+  if (searchBox.contains(e.target) && searchBox.classList.contains("opened")) $("search-close").click();
+  else if (state.split && state.selected) dismiss();
+  else if (searchBox.classList.contains("opened")) $("search-close").click();
+  else if ($("back").offsetWidth) $("back").click();
+});
+
+function feedback(node) {
+  if (!node?.isConnected) return;
+  node.classList.add("feedback");
+  node.querySelector("use")?.setAttribute("href", "#i-check");
+  clearTimeout(node.resetTimer);
+  node.resetTimer = setTimeout(() => {
+    node.classList.remove("feedback");
+    node.querySelector("use")?.setAttribute("href", "#i-copy");
+  }, 1000);
+}
+async function copyItem(item, trigger) {
+  if (copying || !item) return;
+  copying = true;
+  try {
+    const id = await api.Copy(item.id);
+    feedback(trigger);
+    toast("已复制到剪贴板");
+    const follow = !state.split && state.kind !== "favorite" && !state.end;
+    if (follow) {
+      primary.page = 1;
+      primary.list.scrollTop = 0;
+    }
+    await refresh({ select: follow && current?.id === item.id ? id : "" });
+  } catch (e) {
+    showError(e);
+  } finally {
+    copying = false;
+  }
+}
+async function mark(item, flag) {
+  const enabled = !item[flag];
+  try {
+    await api.Mark(item.id, flag, enabled, false);
+  } catch (e) {
+    if (errorText(e) !== "需要确认清理历史") throw e;
+    if (
+      !(await confirmAction(
+        "取消保护并清理记录？",
+        "取消标记后将应用留存规则，超限的普通记录会被永久删除",
+        "继续",
+      ))
+    )
+      return;
+    await api.Mark(item.id, flag, enabled, true);
+  }
+  if (flag === "pinned" && enabled && !state.split) {
+    primary.page = 1;
+    primary.list.scrollTop = 0;
+  }
+  await refresh({ select: state.split ? "" : item.id });
+  toast((enabled ? "已" : "已取消") + (flag === "pinned" ? "置顶" : "收藏"));
+}
+async function action(key, item, trigger) {
+  if (!item) return;
+  closePop(true);
+  try {
+    switch (key) {
+      case "copy":
+        return copyItem(item, trigger);
+      case "favorite":
+      case "pinned":
+        await mark(item, key);
+        break;
+      case "export":
+        if (await api.Export(item.id)) toast("已导出记录");
+        break;
+      case "open":
+        await api.ViewImage(item.id);
+        break;
+      case "delete":
+        if (!(await confirmAction("删除这条记录？", "这条记录将从本地历史中移除，操作无法撤销", "删除")))
+          return;
+        await api.Delete(item.id);
+        await refresh();
+        toast("已删除记录");
+        break;
+    }
+  } catch (e) {
+    showError(e);
+  }
+}
+function showMenu(item, anchor, point) {
+  if (!item) return;
+  const commands = [
+    ["copy", "复制", "copy"],
+    ["export", "导出", "export"],
+    ...(item.kind === "image" ? [["open", "用默认应用查看", "open"]] : []),
+    ["favorite", item.favorite ? "取消收藏" : "收藏", "star"],
+    ["pinned", item.pinned ? "取消置顶" : "置顶", item.pinned ? "unpin" : "pin"],
+    ["delete", "删除", "trash"],
+  ];
+  const menu = commands.map(([key, label, symbol]) => {
+    const b = element("button", key === "delete" ? "danger" : "");
+    b.setAttribute("role", "menuitem");
+    b.append(icon(symbol, key === "favorite" && item.favorite ? "starred" : ""), label);
+    b.onclick = () => action(key, item);
+    return b;
+  });
+  openPop(anchor, "menu", menu, point);
 }
 
+for (const key of ["copy", "export", "favorite", "delete", "pinned"])
+  $(key).onclick = (e) => action(key, current, e.currentTarget);
+content.oncontextmenu = (e) => {
+  if (current?.kind === "image") {
+    e.preventDefault();
+    showMenu(current, content, { x: e.clientX, y: e.clientY });
+  }
+};
+document.addEventListener("keydown", (e) => {
+  if (document.querySelector("dialog[open]") || !(e.ctrlKey || e.metaKey)) return;
+  const key = e.key.toLowerCase();
+  if (["k", "f"].includes(key)) {
+    e.preventDefault();
+    $("find").click();
+  }
+  if (["+", "=", "-", "0"].includes(key)) {
+    e.preventDefault();
+    zoomTo(key === "0" ? 100 : zoom + (key === "-" ? -10 : 10));
+    setZoomOpen(true);
+  }
+});
+function suspend() {
+  background = true;
+  dirty = true;
+  observeImages(false);
+  updateClocks();
+  closeChoices();
+  ++revision;
+  ++detailRevision;
+  nextDetail = null;
+  current = null;
+  clearTimeout(refreshTimer);
+  closePop(true);
+  content.replaceChildren();
+}
+function resume() {
+  background = false;
+  observeImages(true);
+  updateClocks();
+  if (dirty) refresh();
+}
+document.addEventListener("visibilitychange", () => {
+  observeImages(!document.hidden && !background);
+  updateClocks();
+  if (!document.hidden && !background && dirty) refresh();
+});
 async function init() {
   scheduleWindowState();
   api = window.go?.main?.App;
-  if (!api) {
-    $("listener").classList.add("failed");
-    $("listener-text").textContent = "桌面连接失败";
-    return;
-  }
-  const info = await api.Info();
-  $("listener").classList.add(info.listening ? "active" : "failed");
-  $("listener-text").textContent = info.listening ? "正在监听" : "监听未启用";
+  if (!api) throw new Error("无法连接桌面应用");
+  const [info, settings] = await Promise.all([api.Info(), api.Settings()]);
+  background = info.hidden;
+  saved = settings;
+  appearance(saved.prefs);
+  if (saved.platform === "darwin") $("find").title = "搜索历史文字（⌘ F）";
+  $("folder-path").textContent = info.directory;
   $("folder").disabled = !info.directory;
-  if (info.error) {
-    $("notice").textContent = errorText(info.error);
-    $("notice").hidden = false;
-  }
+  message("notice", info.error);
   window.runtime.EventsOn("history:changed", scheduleRefresh);
   window.runtime.EventsOn("history:error", showError);
+  window.runtime.EventsOn("window:hidden", suspend);
+  window.runtime.EventsOn("window:shown", resume);
   await refresh();
 }
-
-$("titlebar-drag").addEventListener("dblclick", toggleMaximize);
-$("window-minimize").addEventListener("click", () => window.runtime?.WindowMinimise());
-$("window-maximize").addEventListener("click", toggleMaximize);
-$("window-close").addEventListener("click", () => window.runtime?.Quit());
-window.addEventListener("resize", scheduleWindowState);
-window.addEventListener("focus", scheduleWindowState);
-
-for (const button of filters) {
-  button.addEventListener("click", () => {
-    if (state.kind === button.dataset.kind) return;
-    state.kind = button.dataset.kind;
-    if (state.kind === "image" && state.query) {
-      state.query = "";
-      $("search").value = "";
-    }
-    for (const filter of filters) filter.setAttribute("aria-pressed", filter === button);
-    refresh();
-  });
-}
-$("search").addEventListener("input", () => {
-  state.query = $("search").value;
-  if (state.query.trim() && state.kind === "image") {
-    state.kind = "";
-    for (const filter of filters) filter.setAttribute("aria-pressed", filter.dataset.kind === "");
-  }
-  state.revision++;
-  scheduleRefresh();
-});
-$("export").addEventListener("click", async () => {
-  if (!state.selected) return;
-  $("export").disabled = true;
-  try {
-    if (await api.Export(state.selected)) toast("已导出记录");
-  } catch (error) {
-    showError(error);
-  } finally {
-    $("export").disabled = false;
-  }
-});
-$("copy").addEventListener("click", async () => {
-  if (!state.selected) return;
-  $("copy").disabled = true;
-  try {
-    await api.Copy(state.selected);
-    toast("已复制到剪贴板");
-  } catch (error) {
-    showError(error);
-  } finally {
-    $("copy").disabled = false;
-  }
-});
-$("settings").addEventListener("click", () => {
-  $("settings-dialog").showModal();
-  updateSettings();
-});
-$("folder").addEventListener("click", () => api?.OpenFolder().catch(showSettingsError));
-$("auto-start").addEventListener("change", (event) => {
-  const enabled = event.target.checked;
-  updateSettings(() => api.SetStartup(enabled));
-});
-for (const action of closeActions) {
-  action.addEventListener("change", () => {
-    if (action.checked) updateSettings(() => api.SetCloseAction(action.value));
-  });
-}
-$("delete").addEventListener("click", () => {
-  if (!state.selected) return;
-  deleting = state.selected;
-  $("delete-dialog").returnValue = "";
-  $("delete-dialog").showModal();
-});
-$("delete-dialog").addEventListener("close", async () => {
-  if ($("delete-dialog").returnValue !== "delete") return;
-  try {
-    await api.Delete(deleting);
-    await refresh();
-    toast("已删除记录");
-  } catch (error) {
-    showError(error);
-  }
-});
-$("back").addEventListener("click", () => {
-  $("panels").classList.remove("show-detail");
-  $("history-list").querySelector('[aria-current="true"]')?.focus();
-});
-document.addEventListener("keydown", (event) => {
-  if (event.ctrlKey && event.key.toLowerCase() === "k" && !$("delete-dialog").open && !$("settings-dialog").open) {
-    event.preventDefault();
-    $("panels").classList.remove("show-detail");
-    $("search").focus();
-    $("search").select();
-  }
-});
-window.addEventListener("DOMContentLoaded", () => init().catch(showError));
+window.addEventListener("DOMContentLoaded", () =>
+  init()
+    .catch((err) => message("notice", err))
+    .finally(() => document.body.classList.remove("booting")),
+);
